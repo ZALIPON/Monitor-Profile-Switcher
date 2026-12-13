@@ -12,6 +12,7 @@ using System.IO;
 using System.Xml;
 using System.Runtime.InteropServices;
 using System.Reflection;
+using System.Threading;
 
 namespace MonitorSwitcherGUI
 {
@@ -73,6 +74,7 @@ namespace MonitorSwitcherGUI
 
             // Build up context menu
             trayMenu = new ContextMenuStrip();
+            trayMenu.ShowItemToolTips = true;
             trayMenu.ImageList = new ImageList();
             trayMenu.ImageList.Images.Add(new Icon(GetType(), "MainIcon.ico"));
             trayMenu.ImageList.Images.Add(new Icon(GetType(), "DeleteProfile.ico"));
@@ -82,6 +84,7 @@ namespace MonitorSwitcherGUI
             trayMenu.ImageList.Images.Add(new Icon(GetType(), "NewProfile.ico"));
             trayMenu.ImageList.Images.Add(new Icon(GetType(), "About.ico"));
             trayMenu.ImageList.Images.Add(new Icon(GetType(), "Hotkey.ico"));
+            trayMenu.ImageList.Images.Add(new Icon(GetType(), "Speaker.ico")); // index 8
 
             // add paypal png logo
             Assembly myAssembly = Assembly.GetExecutingAssembly();
@@ -93,7 +96,7 @@ namespace MonitorSwitcherGUI
 
             // Create tray icon
             trayIcon = new NotifyIcon();
-            trayIcon.Text = "Monitor Profile Switcher";
+            trayIcon.Text = "Monitor Profile Switcher + Audio";
             trayIcon.Icon = new Icon(GetType(), "MainIcon.ico");
             trayIcon.ContextMenuStrip = trayMenu;
             trayIcon.Visible = true;
@@ -273,7 +276,73 @@ namespace MonitorSwitcherGUI
                 newMenuItem = trayMenu.Items.Add(itemCaption);
                 newMenuItem.Click += OnMenuLoad;
                 newMenuItem.ImageIndex = 3;
+                ProfileAudio pa = AudioSwitcher.ReadProfileAudio(profile);
+                newMenuItem.ToolTipText = pa.Enabled ? ("Audio: " + pa.DeviceName) : "Audio: not changed";
             }
+
+            // Audio menus
+            trayMenu.Items.Add("-");
+            List<AudioDevice> audioDevices = new List<AudioDevice>();
+            try { audioDevices = AudioSwitcher.GetPlaybackDevices(); } catch { }
+
+            ToolStripMenuItem audioNowMenu = new ToolStripMenuItem("Audio Output");
+            audioNowMenu.ImageIndex = 8;
+            audioNowMenu.DropDown = new ToolStripDropDownMenu();
+            trayMenu.Items.Add(audioNowMenu);
+            foreach (AudioDevice dev in audioDevices)
+            {
+                ToolStripMenuItem devItem = new ToolStripMenuItem(dev.Name);
+                devItem.Checked = dev.IsDefault;
+                devItem.Tag = dev.Id;
+                devItem.Click += OnMenuAudioNow;
+                audioNowMenu.DropDownItems.Add(devItem);
+            }
+            if (audioDevices.Count == 0)
+                audioNowMenu.DropDownItems.Add("(no playback devices found)").Enabled = false;
+
+            ToolStripMenuItem profileAudioMenu = new ToolStripMenuItem("Set Profile Audio");
+            profileAudioMenu.ImageIndex = 8;
+            profileAudioMenu.DropDown = new ToolStripDropDownMenu();
+            profileAudioMenu.DropDown.ImageList = trayMenu.ImageList;
+            trayMenu.Items.Add(profileAudioMenu);
+            foreach (string profile in profiles)
+            {
+                string profileName = Path.GetFileNameWithoutExtension(profile);
+                ProfileAudio pa = AudioSwitcher.ReadProfileAudio(profile);
+                ToolStripMenuItem pItem = new ToolStripMenuItem(profileName + "  (" + (pa.Enabled ? pa.DeviceName : "audio not changed") + ")");
+                pItem.ImageIndex = 3;
+                pItem.DropDown = new ToolStripDropDownMenu();
+
+                ToolStripMenuItem noneItem = new ToolStripMenuItem("Don't change audio");
+                noneItem.Checked = !pa.Enabled;
+                noneItem.Tag = new string[] { profileName, null, null };
+                noneItem.Click += OnMenuProfileAudio;
+                pItem.DropDownItems.Add(noneItem);
+                pItem.DropDownItems.Add("-");
+
+                bool savedDeviceListed = false;
+                foreach (AudioDevice dev in audioDevices)
+                {
+                    ToolStripMenuItem devItem = new ToolStripMenuItem(dev.Name);
+                    bool match = pa.Enabled && (dev.Id == pa.DeviceId || (string.IsNullOrEmpty(pa.DeviceId) && dev.Name == pa.DeviceName));
+                    devItem.Checked = match;
+                    if (match) savedDeviceListed = true;
+                    devItem.Tag = new string[] { profileName, dev.Id, dev.Name };
+                    devItem.Click += OnMenuProfileAudio;
+                    pItem.DropDownItems.Add(devItem);
+                }
+                // saved device that is not active right now (e.g. TV is off): still show it as selected
+                if (pa.Enabled && !savedDeviceListed)
+                {
+                    ToolStripMenuItem offItem = new ToolStripMenuItem(pa.DeviceName + " (not connected now)");
+                    offItem.Checked = true;
+                    offItem.Enabled = false;
+                    pItem.DropDownItems.Add(offItem);
+                }
+                profileAudioMenu.DropDownItems.Add(pItem);
+            }
+            if (profiles.Length == 0)
+                profileAudioMenu.DropDownItems.Add("(save a profile first)").Enabled = false;
 
             // Menu for saving items
             trayMenu.Items.Add("-");
@@ -340,7 +409,7 @@ namespace MonitorSwitcherGUI
             
             newMenuItem = trayMenu.Items.Add("Donate");
             newMenuItem.Click += OnMenuDonate;
-            newMenuItem.ImageIndex = 8;
+            newMenuItem.ImageIndex = 9;
 
             newMenuItem = trayMenu.Items.Add("Exit");
             newMenuItem.Click += OnMenuExit;
@@ -371,7 +440,7 @@ namespace MonitorSwitcherGUI
 
         public void OnMenuAbout(object sender, EventArgs e)
         { 
-            MessageBox.Show("Monitor Profile Switcher by Martin Krämer \n(MartinKraemer84@gmail.com)\nVersion 0.8.0.0\nCopyright 2013-2017 \n\nhttps://sourceforge.net/projects/monitorswitcher/", "About Monitor Profile Switcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("Monitor Profile Switcher by Martin Krämer \n(MartinKraemer84@gmail.com)\nVersion 0.8.0.0\nCopyright 2013-2017 \n\nhttps://sourceforge.net/projects/monitorswitcher/\n\nModified version with audio output switching.\nSource of this version is included with the download (MPL 2.0).", "About Monitor Profile Switcher + Audio", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         public void OnMenuDonate(object sender, EventArgs e)
@@ -398,6 +467,10 @@ namespace MonitorSwitcherGUI
                         trayIcon.BalloonTipText = "MonitorSwitcher was unable to save the current profile to a new profile with name\"" + profileName + "\"";
                         trayIcon.BalloonTipIcon = ToolTipIcon.Error;
                         trayIcon.ShowBalloonTip(5000);
+                    }
+                    else
+                    {
+                        SaveProfileAudio(profileName, true);
                     }
                 }
             }
@@ -435,13 +508,75 @@ namespace MonitorSwitcherGUI
 
         public void LoadProfile(string name)
         {
-            if (!MonitorSwitcher.LoadDisplaySettings(ProfileFileFromName(name)))
+            string profileFile = ProfileFileFromName(name);
+            if (!MonitorSwitcher.LoadDisplaySettings(profileFile))
             {
                 trayIcon.BalloonTipTitle = "Failed to load Multi Monitor profile";
                 trayIcon.BalloonTipText = "MonitorSwitcher was unable to load the previously saved profile \"" + name + "\"";
                 trayIcon.BalloonTipIcon = ToolTipIcon.Error;
                 trayIcon.ShowBalloonTip(5000);
             }
+
+            // Switch audio in the background: a TV's HDMI audio appears a few seconds after its screen turns on
+            Thread audioThread = new Thread(() =>
+            {
+                string error;
+                try { error = AudioSwitcher.ApplyProfileAudio(profileFile, 10000); }
+                catch (Exception ex) { error = "Audio error: " + ex.Message; }
+                if (error != null && IsHandleCreated)
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        trayIcon.BalloonTipTitle = "Could not switch audio";
+                        trayIcon.BalloonTipText = error;
+                        trayIcon.BalloonTipIcon = ToolTipIcon.Warning;
+                        trayIcon.ShowBalloonTip(5000);
+                    });
+                }
+            });
+            audioThread.IsBackground = true;
+            audioThread.SetApartmentState(ApartmentState.STA);
+            audioThread.Start();
+        }
+
+        // Store the current default playback device in the profile.
+        // When re-saving a profile whose audio was set to "Don't change audio", keep it that way.
+        private void SaveProfileAudio(string profileName, bool isNewProfile)
+        {
+            string profileFile = ProfileFileFromName(profileName);
+            try
+            {
+                if (!isNewProfile && File.Exists(AudioSwitcher.AudioFileForProfile(profileFile))
+                    && !AudioSwitcher.ReadProfileAudio(profileFile).Enabled)
+                    return;
+                AudioSwitcher.SaveCurrentAudioToProfile(profileFile);
+            }
+            catch { }
+        }
+
+        public void OnMenuAudioNow(object sender, EventArgs e)
+        {
+            string id = ((ToolStripMenuItem)sender).Tag as string;
+            bool ok = false;
+            try { ok = AudioSwitcher.SetDefaultPlaybackDevice(id); } catch { }
+            if (!ok)
+            {
+                trayIcon.BalloonTipTitle = "Could not switch audio";
+                trayIcon.BalloonTipText = "Windows refused to change the default playback device.";
+                trayIcon.BalloonTipIcon = ToolTipIcon.Warning;
+                trayIcon.ShowBalloonTip(5000);
+            }
+        }
+
+        public void OnMenuProfileAudio(object sender, EventArgs e)
+        {
+            string[] tag = ((ToolStripMenuItem)sender).Tag as string[];
+            string profileFile = ProfileFileFromName(tag[0]);
+            ProfileAudio pa = new ProfileAudio();
+            pa.Enabled = tag[1] != null;
+            pa.DeviceId = tag[1];
+            pa.DeviceName = tag[2];
+            try { AudioSwitcher.WriteProfileAudio(profileFile, pa); } catch { }
         }
 
         public void OnMenuLoad(object sender, EventArgs e)
@@ -451,7 +586,11 @@ namespace MonitorSwitcherGUI
 
         public void OnMenuSave(object sender, EventArgs e)
         {
-            if (!MonitorSwitcher.SaveDisplaySettings(ProfileFileFromName(((ToolStripMenuItem)sender).Text)))
+            if (MonitorSwitcher.SaveDisplaySettings(ProfileFileFromName(((ToolStripMenuItem)sender).Text)))
+            {
+                SaveProfileAudio(((ToolStripMenuItem)sender).Text, false);
+            }
+            else
             {
                 trayIcon.BalloonTipTitle = "Failed to save Multi Monitor profile";
                 trayIcon.BalloonTipText = "MonitorSwitcher was unable to save the current profile to name\"" + ((ToolStripMenuItem)sender).Text + "\"";
@@ -463,6 +602,7 @@ namespace MonitorSwitcherGUI
         public void OnMenuDelete(object sender, EventArgs e)
         {
             File.Delete(ProfileFileFromName(((ToolStripMenuItem)sender).Text));
+            try { AudioSwitcher.DeleteProfileAudio(ProfileFileFromName(((ToolStripMenuItem)sender).Text)); } catch { }
         }
 
         public void OnTrayClick(object sender, MouseEventArgs e)

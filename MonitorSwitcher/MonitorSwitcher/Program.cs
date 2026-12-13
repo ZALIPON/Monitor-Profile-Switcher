@@ -17,6 +17,7 @@ namespace MonitorSwitcherGUI
     {
         private static Boolean debug;
         private static Boolean noIDMatch;
+        private static Boolean noAudio;
 
         public static void DebugOutput(String text)
         {
@@ -624,6 +625,7 @@ namespace MonitorSwitcherGUI
         {
             debug = false;
             noIDMatch = false;
+            noAudio = false;
 
             Boolean validCommand = false;
             foreach (string iArg in args)
@@ -640,12 +642,33 @@ namespace MonitorSwitcherGUI
                         noIDMatch = true;
                         DebugOutput("\nDisabled matching of adapter IDs");
                         break;
+                    case "-noaudio":
+                        noAudio = true;
+                        break;
                     case "-save":
-                        SaveDisplaySettings(argElements[1]);
+                        if (SaveDisplaySettings(argElements[1]) && !noAudio)
+                        {
+                            try
+                            {
+                                AudioDevice dev = AudioSwitcher.SaveCurrentAudioToProfile(argElements[1]);
+                                if (dev != null) Console.WriteLine("Saved audio device: " + dev.Name);
+                            }
+                            catch (Exception ex) { Console.WriteLine("Could not save audio device: " + ex.Message); }
+                        }
                         validCommand = true;
                         break;
                     case "-load":
                         LoadDisplaySettings(argElements[1]);
+                        if (!noAudio)
+                        {
+                            string audioError = AudioSwitcher.ApplyProfileAudio(argElements[1], 8000);
+                            if (audioError != null) Console.WriteLine(audioError);
+                        }
+                        validCommand = true;
+                        break;
+                    case "-audiolist":
+                        foreach (AudioDevice d in AudioSwitcher.GetPlaybackDevices())
+                            Console.WriteLine((d.IsDefault ? "* " : "  ") + d.Name + "\t" + d.Id);
                         validCommand = true;
                         break;
                     case "-print":
@@ -669,13 +692,15 @@ namespace MonitorSwitcherGUI
 
             if (!validCommand)
             {
-                Console.WriteLine("Monitor Profile Switcher command line utlility (version 0.8.0.0):\n");
+                Console.WriteLine("Monitor Profile Switcher command line utility (version 0.8.0.0 + audio):\n");
                 Console.WriteLine("Paremeters to MonitorSwitcher.exe:");
                 Console.WriteLine("\t -save:{xmlfile} \t save the current monitor configuration to file (full path)");
                 Console.WriteLine("\t -load:{xmlfile} \t load and apply monitor configuration from file (full path)");
                 Console.WriteLine("\t -debug \t\t enable debug output (parameter must come before -load or -save)");
                 Console.WriteLine("\t -noidmatch \t\t disable matching of adapter IDs");
                 Console.WriteLine("\t -print \t\t print current monitor configuration to console");
+                Console.WriteLine("\t -noaudio \t\t don't save/apply the audio device (must come before -load or -save)");
+                Console.WriteLine("\t -audiolist \t\t list playback devices (* = current default)");
                 Console.WriteLine("");
                 Console.WriteLine("Examples:");
                 Console.WriteLine("\tMonitorSwitcher.exe -save:MyProfile.xml");
