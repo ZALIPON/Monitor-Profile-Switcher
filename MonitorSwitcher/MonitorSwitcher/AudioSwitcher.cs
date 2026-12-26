@@ -9,6 +9,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,6 +22,8 @@ namespace MonitorSwitcherGUI
         public string Id;
         public string Name;
         public bool IsDefault;
+        public bool IsConsoleDefault;
+        public bool IsCommunicationsDefault;
 
         public override string ToString() { return Name; }
     }
@@ -28,13 +31,23 @@ namespace MonitorSwitcherGUI
     /// <summary>Audio setting stored next to a monitor profile (ProfileName.audio).</summary>
     public class ProfileAudio
     {
-        public bool Enabled;     // false = profile does not touch audio
+        public bool Enabled;     // main playback only, as stored in older .audio files
         public string DeviceId;
         public string DeviceName;
+        public string CommunicationsId;
+        public string CommunicationsName;
+
+        public bool HasCommunications
+        {
+            get { return !string.IsNullOrEmpty(CommunicationsId) || !string.IsNullOrEmpty(CommunicationsName); }
+        }
     }
 
     public static class AudioSwitcher
     {
+        public const int TimeoutMs = 10000;
+        public const int RetryIntervalMs = 500;
+
         #region COM interop
 
         private enum EDataFlow { eRender = 0, eCapture = 1, eAll = 2 }
@@ -150,20 +163,29 @@ namespace MonitorSwitcherGUI
             }
         }
 
-        /// <summary>Active playback devices, with the current default marked.</summary>
+        private static string GetDefaultId(IMMDeviceEnumerator enumerator, ERole role)
+        {
+            IMMDevice device;
+            if (enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, role, out device) != 0 || device == null)
+                return null;
+            try
+            {
+                string id;
+                return device.GetId(out id) == 0 ? id : null;
+            }
+            finally { Marshal.ReleaseComObject(device); }
+        }
+
+        /// <summary>Active playback devices, with the defaults for each Windows role marked.</summary>
         public static List<AudioDevice> GetPlaybackDevices()
         {
             List<AudioDevice> result = new List<AudioDevice>();
             IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
             try
             {
-                string defaultId = null;
-                IMMDevice def;
-                if (enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out def) == 0 && def != null)
-                {
-                    def.GetId(out defaultId);
-                    Marshal.ReleaseComObject(def);
-                }
+                string defaultId = GetDefaultId(enumerator, ERole.eMultimedia);
+                string consoleId = GetDefaultId(enumerator, ERole.eConsole);
+                string communicationsId = GetDefaultId(enumerator, ERole.eCommunications);
 
                 IMMDeviceCollection collection;
                 if (enumerator.EnumAudioEndpoints(EDataFlow.eRender, DEVICE_STATE_ACTIVE, out collection) != 0 || collection == null)
@@ -179,7 +201,10 @@ namespace MonitorSwitcherGUI
                     string id;
                     device.GetId(out id);
                     string name = GetFriendlyName(device) ?? id;
-                    result.Add(new AudioDevice { Id = id, Name = name, IsDefault = (id == defaultId) });
+                    result.Add(new AudioDevice {
+                        Id = id, Name = name, IsDefault = id == defaultId,
+                        IsConsoleDefault = id == consoleId, IsCommunicationsDefault = id == communicationsId
+                    });
                     Marshal.ReleaseComObject(device);
                 }
                 Marshal.ReleaseComObject(collection);
@@ -192,23 +217,15 @@ namespace MonitorSwitcherGUI
             return result;
         }
 
-        public static AudioDevice GetDefaultPlaybackDevice()
-        {
-            foreach (AudioDevice d in GetPlaybackDevices())
-                if (d.IsDefault) return d;
-            return null;
-        }
-
-        /// <summary>Make a device the default for all roles (console, multimedia, communications).</summary>
-        public static bool SetDefaultPlaybackDevice(string deviceId)
+        public static bool SetDefaultPlaybackDevice(string deviceId, bool communications = false)
         {
             IPolicyConfig policy = (IPolicyConfig)new PolicyConfigCom();
             try
             {
-                int hr1 = policy.SetDefaultEndpoint(deviceId, ERole.eConsole);
-                int hr2 = policy.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
-                int hr3 = policy.SetDefaultEndpoint(deviceId, ERole.eCommunications);
-                return hr1 == 0 && hr2 == 0 && hr3 == 0;
+                if (communications)
+                    return policy.SetDefaultEndpoint(deviceId, ERole.eCommunications) == 0;
+                return policy.SetDefaultEndpoint(deviceId, ERole.eConsole) == 0
+                    && policy.SetDefaultEndpoint(deviceId, ERole.eMultimedia) == 0;
             }
             finally
             {
@@ -220,10 +237,15 @@ namespace MonitorSwitcherGUI
         public static AudioDevice FindDevice(List<AudioDevice> devices, string id, string name)
         {
             foreach (AudioDevice d in devices)
-                if (!string.IsNullOrEmpty(id) && d.Id == id) return d;
+                if (!string.IsNullOrEmpty(id) && string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase)) return d;
+            AudioDevice match = null;
             foreach (AudioDevice d in devices)
-                if (!string.IsNullOrEmpty(name) && string.Equals(d.Name, name, StringComparison.CurrentCultureIgnoreCase)) return d;
-            return null;
+            {
+                if (string.IsNullOrEmpty(name) || !string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (match != null) return null; // Multiple active devices with the same name.
+                match = d;
+            }
+            return match;
         }
 
         #region Profile audio files
@@ -250,6 +272,8 @@ namespace MonitorSwitcherGUI
                     if (k == "enabled") pa.Enabled = (v == "1" || v.ToLowerInvariant() == "true");
                     else if (k == "id") pa.DeviceId = v;
                     else if (k == "name") pa.DeviceName = v;
+                    else if (k == "communicationsid") pa.CommunicationsId = v;
+                    else if (k == "communicationsname") pa.CommunicationsName = v;
                 }
             }
             catch { }
@@ -262,7 +286,9 @@ namespace MonitorSwitcherGUI
             File.WriteAllLines(file, new string[] {
                 "enabled=" + (pa.Enabled ? "1" : "0"),
                 "id=" + (pa.DeviceId ?? ""),
-                "name=" + (pa.DeviceName ?? "")
+                "name=" + (pa.DeviceName ?? ""),
+                "communicationsId=" + (pa.CommunicationsId ?? ""),
+                "communicationsName=" + (pa.CommunicationsName ?? "")
             }, Encoding.UTF8);
         }
 
@@ -272,47 +298,68 @@ namespace MonitorSwitcherGUI
             if (File.Exists(file)) File.Delete(file);
         }
 
-        /// <summary>Remember the current default playback device in the profile.</summary>
+        /// <summary>Capture current outputs, preserving "Don't change" separately for each role.</summary>
         public static AudioDevice SaveCurrentAudioToProfile(string profileXmlPath)
         {
-            AudioDevice def = GetDefaultPlaybackDevice();
-            if (def == null) return null;
-            WriteProfileAudio(profileXmlPath, new ProfileAudio { Enabled = true, DeviceId = def.Id, DeviceName = def.Name });
-            return def;
+            bool isNew = !File.Exists(AudioFileForProfile(profileXmlPath));
+            ProfileAudio pa = ReadProfileAudio(profileXmlPath);
+            List<AudioDevice> devices = GetPlaybackDevices();
+            AudioDevice main = devices.Find(d => d.IsDefault);
+            AudioDevice calls = devices.Find(d => d.IsCommunicationsDefault);
+            if (main != null && (isNew || pa.Enabled))
+            {
+                pa.Enabled = true;
+                pa.DeviceId = main.Id;
+                pa.DeviceName = main.Name;
+            }
+            if (calls != null && (isNew || pa.HasCommunications))
+            {
+                pa.CommunicationsId = calls.Id;
+                pa.CommunicationsName = calls.Name;
+            }
+            WriteProfileAudio(profileXmlPath, pa);
+            return pa.Enabled ? main : null;
         }
 
-        /// <summary>
-        /// Apply the audio device stored in a profile. HDMI/DisplayPort audio (a TV's speakers)
-        /// only appears a moment after its display is switched on, so this waits for the device
-        /// to show up for up to timeoutMs. Returns null on success or when the profile has no
-        /// audio setting, otherwise an error message.
-        /// </summary>
-        public static string ApplyProfileAudio(string profileXmlPath, int timeoutMs)
+        internal static string ApplyToDevices(ProfileAudio pa, List<AudioDevice> devices, Func<string, bool, bool> setDefault)
+        {
+            string error = null;
+            if (pa.Enabled)
+            {
+                AudioDevice main = FindDevice(devices, pa.DeviceId, pa.DeviceName);
+                if (main == null)
+                    error = "Playback device unavailable: " + pa.DeviceName;
+                else if ((!main.IsDefault || !main.IsConsoleDefault) && !setDefault(main.Id, false))
+                    error = "Could not select playback device: " + main.Name;
+            }
+            if (pa.HasCommunications)
+            {
+                AudioDevice calls = FindDevice(devices, pa.CommunicationsId, pa.CommunicationsName);
+                if (calls == null)
+                    return "Communications device unavailable: " + pa.CommunicationsName;
+                if (!calls.IsCommunicationsDefault && !setDefault(calls.Id, true))
+                    return "Could not select communications device: " + calls.Name;
+            }
+            return error;
+        }
+
+        // One attempt. The GUI schedules retries on its message loop so a new hotkey can stop them.
+        public static string TryApplyProfileAudio(ProfileAudio pa)
+        {
+            if (!pa.Enabled && !pa.HasCommunications) return null;
+            try { return ApplyToDevices(pa, GetPlaybackDevices(), SetDefaultPlaybackDevice); }
+            catch (Exception ex) { return "Audio error: " + ex.Message; }
+        }
+
+        public static string ApplyProfileAudio(string profileXmlPath)
         {
             ProfileAudio pa = ReadProfileAudio(profileXmlPath);
-            if (!pa.Enabled)
-                return null;
-
-            DateTime until = DateTime.Now.AddMilliseconds(timeoutMs);
+            Stopwatch wait = Stopwatch.StartNew();
             while (true)
             {
-                try
-                {
-                    AudioDevice dev = FindDevice(GetPlaybackDevices(), pa.DeviceId, pa.DeviceName);
-                    if (dev != null)
-                    {
-                        if (dev.IsDefault) return null;
-                        if (SetDefaultPlaybackDevice(dev.Id)) return null;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (DateTime.Now >= until) return "Audio error: " + ex.Message;
-                }
-
-                if (DateTime.Now >= until)
-                    return "Audio device \"" + pa.DeviceName + "\" was not found. Is it connected and turned on?";
-                Thread.Sleep(500);
+                string error = TryApplyProfileAudio(pa);
+                if (error == null || wait.ElapsedMilliseconds >= TimeoutMs) return error;
+                Thread.Sleep(RetryIntervalMs);
             }
         }
 

@@ -1,20 +1,17 @@
 # Monitor Profile Switcher + Audio
 
-A fork of [Monitor Profile Switcher](https://sourceforge.net/projects/monitorswitcher/) by Martin Krämer that also **switches the Windows default playback device** with each monitor profile.
+Switch displays, main playback and voice chat with one hotkey. For example, a desk profile can use two monitors and a headset. A TV profile can move playback to HDMI while keeping calls on the headset.
 
-Example: a **Desk** profile with two monitors and your headset, and a **TV** profile with the TV screen and the TV speakers. One click (or hotkey) from the tray switches both the screens and the sound.
+This fork builds on [lucasma20's audio extension](https://github.com/lucasma20/Monitor-Profile-Switcher-Audio) for version 0.8.0.0 of [Martin Krämer's Monitor Profile Switcher](https://sourceforge.net/projects/monitorswitcher/).
 
-This repository is forked from [tbmc/Monitor-Profile-Switcher](https://github.com/tbmc/Monitor-Profile-Switcher), a GitHub mirror of the original SourceForge project (version 0.8.0.0).
+## Profile audio
 
-## What's new
+- **Set Profile Audio → profile → Playback** selects the Windows console and multimedia output. **Communications** selects the output for calls. Each menu has its own **Don't change** option. Microphones are unaffected.
+- Saving a new profile captures both current outputs. Saving again refreshes the selected roles and preserves **Don't change**. Hover over a profile to see the assignments.
+- The app waits for Windows to accept the display change before selecting audio. It retries unavailable outputs every half second for up to 10 seconds so HDMI audio has time to appear. In the tray app, the next profile selection cancels outstanding retries even if the new display change fails.
+- **Audio Output** changes main playback immediately and cancels any pending retry. Apps pinned to a particular output may ignore Windows defaults.
 
-- **Profiles remember a sound device.** When you save a profile, the current default playback device is saved with it. Loading the profile switches the screens first, then the sound. The app waits up to 10 seconds for HDMI/DisplayPort audio, which only shows up after the TV turns on.
-- **Audio Output** menu: switch the sound device right away, without changing the screens.
-- **Set Profile Audio** menu: pick a different sound device for a profile, or choose "Don't change audio".
-- Hover over a profile in the tray menu to see its sound device.
-- Command line: `-save` and `-load` include audio, `-noaudio` skips it, and `-audiolist` lists the sound devices.
-
-Each profile is stored as `Name.xml` (screens) plus `Name.audio` (sound device) in `%APPDATA%\MonitorSwitcher\Profiles`. Profiles from the original version still work and simply leave the sound alone.
+Normal builds use `%APPDATA%\MonitorSwitcher\Profiles`. Each profile has a display file (`Name.xml`) and an optional audio file (`Name.audio`). XML-only profiles leave both outputs alone. Older audio files without a communications device leave calls alone.
 
 ## Usage
 
@@ -28,20 +25,36 @@ Windows 10/11 already includes the required .NET Framework 4.
 ## Command line
 
 ```
-MonitorSwitcher.exe -save:"C:\path\TV.xml"     save screens + current sound device
-MonitorSwitcher.exe -load:"C:\path\TV.xml"     apply screens + sound device
+MonitorSwitcher.exe -save:"C:\path\TV.xml"     save screens and default outputs
+MonitorSwitcher.exe -load:"C:\path\TV.xml"     apply screens and selected outputs
 MonitorSwitcher.exe -noaudio -load:"..."       screens only
-MonitorSwitcher.exe -audiolist                 list sound devices (* = default)
+MonitorSwitcher.exe -audiolist                 * for playback, + for communications
 ```
 
 ## How audio switching works
 
-`MonitorSwitcher/MonitorSwitcher/AudioSwitcher.cs` lists playback devices with the Windows Core Audio API (`IMMDeviceEnumerator`). It sets the default device for the console, multimedia and communications roles through `IPolicyConfig`, the same interface the Windows Sound control panel uses. It doesn't need any extra libraries or NuGet packages. Devices are matched by their endpoint ID first and their name second.
+`AudioSwitcher.cs` lists active playback devices with Windows Core Audio and uses `IPolicyConfig` to set defaults. It matches the endpoint ID first and falls back to an exact name only if a single active device matches. The CLI returns a nonzero exit code on a failed display load or audio switch. Separate CLI processes do not cancel each other.
 
 ## Building
 
-- **Visual Studio:** open `MonitorSwitcherGUI/MonitorSwitcherGUI.sln` and build.
-- **Without Visual Studio:** run `build.sh` with Mono installed (`mono-devel`). It writes both executables to `bin/`.
+Open `MonitorSwitcherGUI/MonitorSwitcherGUI.sln` in Visual Studio for a normal build. The existing `build.sh` script builds a normal copy with Mono (`mono-devel`) in `bin/`.
+
+For a separate test copy, run this command in Visual Studio Developer PowerShell with the .NET Framework 4 targeting pack installed.
+
+```powershell
+msbuild .\MonitorSwitcherGUI\MonitorSwitcherGUI\MonitorSwitcherGUI.csproj /t:Rebuild /p:Configuration=Release /p:Platform=x86 /p:DefineConstants=TEST_BUILD
+```
+
+Copy both EXEs from `MonitorSwitcherGUI\MonitorSwitcherGUI\bin\Release` into a separate writable folder. The test GUI has a speaker icon and a **TEST** label. By default it reads `Settings\Hotkeys.xml` and `Settings\Profiles` next to the EXEs. Use copies of your profiles and different hotkeys if the original app is running. An explicit `-settings:` argument overrides this directory. Both apps control the same Windows displays and outputs.
+
+Run the audio regression tests with simulated devices from the repository root.
+
+```powershell
+csc /nologo /platform:x86 /warnaserror+ "/out:$env:TEMP\MonitorAudioTests.exe" .\MonitorSwitcher\MonitorSwitcher\AudioSwitcher.cs .\tests\AudioTests.cs
+& "$env:TEMP\MonitorAudioTests.exe"
+```
+
+For a hardware check, switch to the TV and back, verify playback and calls separately, then switch back while HDMI is still starting. Confirm that delayed HDMI audio cannot take over after returning to the desk.
 
 ## License
 

@@ -27,16 +27,11 @@ namespace MonitorSwitcherGUI
             }
         }
 
-        public static Boolean LoadDisplaySettings(String fileName)
+        private static void ReadDisplaySettings(XmlReader xml,
+            List<CCDWrapper.DisplayConfigPathInfo> pathInfoList,
+            List<CCDWrapper.DisplayConfigModeInfo> modeInfoList,
+            List<CCDWrapper.MonitorAdditionalInfo> additionalInfoList)
         {
-            DebugOutput("Loading display settings from file: " + fileName);
-            if (!File.Exists(fileName))
-            {
-                Console.WriteLine("Failed to load display settings because file does not exist: " + fileName);
-
-                return false;
-            }
-
             // Objects for DeSerialization of pathInfo and modeInfo classes
             DebugOutput("Initializing objects for Serialization");
             System.Xml.Serialization.XmlSerializer readerAdditionalInfo = new System.Xml.Serialization.XmlSerializer(typeof(CCDWrapper.MonitorAdditionalInfo));
@@ -46,15 +41,9 @@ namespace MonitorSwitcherGUI
             System.Xml.Serialization.XmlSerializer readerModeInfoType = new System.Xml.Serialization.XmlSerializer(typeof(CCDWrapper.DisplayConfigModeInfoType));
             System.Xml.Serialization.XmlSerializer readerModeAdapterID = new System.Xml.Serialization.XmlSerializer(typeof(CCDWrapper.LUID));
 
-            // Lists for storing the results
-            List<CCDWrapper.DisplayConfigPathInfo> pathInfoList = new List<CCDWrapper.DisplayConfigPathInfo>();
-            List<CCDWrapper.DisplayConfigModeInfo> modeInfoList = new List<CCDWrapper.DisplayConfigModeInfo>();
-            List<CCDWrapper.MonitorAdditionalInfo> additionalInfoList = new List<CCDWrapper.MonitorAdditionalInfo>();
-
             // Loading the xml file
             DebugOutput("Parsing XML file");
-            XmlReader xml = XmlReader.Create(fileName);
-            xml.Read();
+            xml.ReadStartElement("displaySettings");
             while (true)
             {
                 DebugOutput("\tXML Element: " + xml.Name);
@@ -68,11 +57,8 @@ namespace MonitorSwitcherGUI
                 {
                     DebugOutput("\t\tReading modeInfo");
                     CCDWrapper.DisplayConfigModeInfo modeInfo = new CCDWrapper.DisplayConfigModeInfo();
-                    xml.Read();
-                    xml.Read();
-                    modeInfo.id = Convert.ToUInt32(xml.Value);                    
-                    xml.Read();
-                    xml.Read();
+                    xml.ReadStartElement("modeInfo");
+                    modeInfo.id = XmlConvert.ToUInt32(xml.ReadElementContentAsString("id", ""));
                     modeInfo.adapterId = (CCDWrapper.LUID)readerModeAdapterID.Deserialize(xml);
                     modeInfo.infoType = (CCDWrapper.DisplayConfigModeInfoType)readerModeInfoType.Deserialize(xml);
                     if (modeInfo.infoType == CCDWrapper.DisplayConfigModeInfoType.Target)
@@ -98,12 +84,41 @@ namespace MonitorSwitcherGUI
                     continue;
                 }
 
-                    if (!xml.Read())
+                if (!xml.Read())
                 {
                     break;
                 }
             }
-            xml.Close();
+        }
+
+        public static Boolean LoadDisplaySettings(String fileName)
+        {
+            DebugOutput("Loading display settings from file: " + fileName);
+            if (!File.Exists(fileName))
+            {
+                Console.WriteLine("Failed to load display settings because file does not exist: " + fileName);
+                return false;
+            }
+
+            var pathInfoList = new List<CCDWrapper.DisplayConfigPathInfo>();
+            var modeInfoList = new List<CCDWrapper.DisplayConfigModeInfo>();
+            var additionalInfoList = new List<CCDWrapper.MonitorAdditionalInfo>();
+            try
+            {
+                using (XmlReader xml = XmlReader.Create(fileName))
+                    ReadDisplaySettings(xml, pathInfoList, modeInfoList, additionalInfoList);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Failed to read display profile: " + ex.Message);
+                return false;
+            }
+            if (pathInfoList.Count == 0 || modeInfoList.Count == 0 ||
+                (additionalInfoList.Count > 0 && additionalInfoList.Count < modeInfoList.Count))
+            {
+                Console.WriteLine("Empty or incomplete display profile: " + fileName);
+                return false;
+            }
             DebugOutput("Parsing of XML file successful");
 
             // Convert C# lists to simply array
@@ -653,22 +668,36 @@ namespace MonitorSwitcherGUI
                                 AudioDevice dev = AudioSwitcher.SaveCurrentAudioToProfile(argElements[1]);
                                 if (dev != null) Console.WriteLine("Saved audio device: " + dev.Name);
                             }
-                            catch (Exception ex) { Console.WriteLine("Could not save audio device: " + ex.Message); }
+                            catch (Exception ex)
+                            {
+                                Console.WriteLine("Could not save audio device: " + ex.Message);
+                                Environment.ExitCode = 1;
+                            }
                         }
                         validCommand = true;
                         break;
                     case "-load":
-                        LoadDisplaySettings(argElements[1]);
+                        validCommand = true;
+                        if (!LoadDisplaySettings(argElements.ElementAtOrDefault(1)))
+                        {
+                            Environment.ExitCode = 1;
+                            break;
+                        }
                         if (!noAudio)
                         {
-                            string audioError = AudioSwitcher.ApplyProfileAudio(argElements[1], 8000);
-                            if (audioError != null) Console.WriteLine(audioError);
+                            string audioError;
+                            try { audioError = AudioSwitcher.ApplyProfileAudio(argElements[1]); }
+                            catch (Exception ex) { audioError = "Could not switch audio: " + ex.Message; }
+                            if (audioError != null)
+                            {
+                                Console.WriteLine(audioError);
+                                Environment.ExitCode = 1;
+                            }
                         }
-                        validCommand = true;
                         break;
                     case "-audiolist":
                         foreach (AudioDevice d in AudioSwitcher.GetPlaybackDevices())
-                            Console.WriteLine((d.IsDefault ? "* " : "  ") + d.Name + "\t" + d.Id);
+                            Console.WriteLine((d.IsDefault ? "*" : " ") + (d.IsCommunicationsDefault ? "+ " : "  ") + d.Name + "\t" + d.Id);
                         validCommand = true;
                         break;
                     case "-print":
@@ -700,7 +729,7 @@ namespace MonitorSwitcherGUI
                 Console.WriteLine("\t -noidmatch \t\t disable matching of adapter IDs");
                 Console.WriteLine("\t -print \t\t print current monitor configuration to console");
                 Console.WriteLine("\t -noaudio \t\t don't save/apply the audio device (must come before -load or -save)");
-                Console.WriteLine("\t -audiolist \t\t list playback devices (* = current default)");
+                Console.WriteLine("\t -audiolist \t\t list playback devices (* = default, + = communications default)");
                 Console.WriteLine("");
                 Console.WriteLine("Examples:");
                 Console.WriteLine("\tMonitorSwitcher.exe -save:MyProfile.xml");
